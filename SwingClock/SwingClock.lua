@@ -33,6 +33,13 @@ local SWING_MH, SWING_OH, SWING_RANGED = 0, 1, 2
 
 local UNSEALED_WRATH_SPELL_ID = 1310735
 local MAX_ECHO_STACKS         = 3
+local MAX_COMBO_POINTS        = 5
+
+local DRUID_OMEN_CLEARCAST_IDS = {
+    [16870]  = true, -- Clearcasting (Omen of Clarity - Classic / WoW Forever)
+    [135700] = true, -- Clearcasting (Feral fallback)
+}
+local DRUID_OMEN_ICON_FALLBACK = 136170 -- Spell_Shadow_ManaBurn (Clearcasting)
 
 -- WoW Forever Unsealed Wrath Echo buffs (verified from DBCache.bin)
 local ECHO_SPELL_IDS = {
@@ -139,7 +146,15 @@ local isEditModeOpen = false
 local testTimers = {}
 local testDualPreview = false
 local testPaladinPreview = false
+local testDruidPreview = false
+local testDruidForm = "cat"
+local testDruidCP = 0
+local testDruidPower = 0
+local testDruidOmenActive = false
 local isPaladinClass = false
+local isDruidClass = false
+local druidForm = "other" -- "cat", "bear", or "other"
+local omenState = { active = false, icon = DRUID_OMEN_ICON_FALLBACK, duration = 0, expirationTime = 0 }
 local hasUnsealedWrath = false
 local hasShieldSpecialization = false
 local shieldSpecRank = 0
@@ -261,6 +276,7 @@ local function GetPlayerRangedSpeed()
 end
 
 local UpdateOffHandVisibility, UpdatePaladinUI, RefreshPaladinStatus, RefreshPaladinAuras, EnsureLoopRunning -- forward declarations
+local UpdateDruidUI, RefreshDruidStatus, UpdateDruidPowerBar, UpdateDruidComboPoints, BuildNativeDruidAuras, QueueNativeAuraRebuild -- forward declarations
 
 local function RefreshOffHandStatus()
     local _, ohSpeed = GetPlayerWeaponSpeeds()
@@ -752,15 +768,56 @@ local function ActivateSealFromCast(spellID, spellName, iconOverride)
     if EnsureLoopRunning then EnsureLoopRunning() end
 end
 
-local function DetectPlayerIsPaladin()
-    if not UnitClass then return false end
+local function DetectPlayerClassToken()
+    if not UnitClass then return nil end
     local ok, _, cls = pcall(UnitClass, "player")
     if (not ok or not cls or IsSecret(cls)) and UnitClassBase then
         local ok2, cls2 = pcall(UnitClassBase, "player")
         if ok2 then cls = cls2 end
     end
-    if not cls or IsSecret(cls) or type(cls) ~= "string" then return false end
-    return cls:upper() == "PALADIN"
+    if not cls or IsSecret(cls) or type(cls) ~= "string" then return nil end
+    return cls:upper()
+end
+
+local function DetectPlayerIsPaladin()
+    return DetectPlayerClassToken() == "PALADIN"
+end
+
+local function DetectPlayerIsDruid()
+    return DetectPlayerClassToken() == "DRUID"
+end
+
+local function DetectDruidForm()
+    if not isDruidClass then return "other" end
+    if GetShapeshiftFormID then
+        local ok, formID = pcall(GetShapeshiftFormID)
+        if ok and not IsSecret(formID) and type(formID) == "number" then
+            if formID == 1 then return "cat" end            -- CAT_FORM
+            if formID == 5 or formID == 8 then return "bear" end -- BEAR_FORM / DIRE_BEAR_FORM
+            if formID > 0 then return "other" end           -- Travel, Aquatic, Moonkin, Tree, Flight
+        end
+    end
+    -- Secret-safe fallback via primary power type (Energy = Cat, Rage = Bear/Dire Bear)
+    if UnitPowerType then
+        local okP, pType = pcall(UnitPowerType, "player")
+        if okP and not IsSecret(pType) and type(pType) == "number" then
+            local energyEnum = (Enum and Enum.PowerType and Enum.PowerType.Energy) or 3
+            local rageEnum = (Enum and Enum.PowerType and Enum.PowerType.Rage) or 1
+            if pType == energyEnum then return "cat" end
+            if pType == rageEnum then return "bear" end
+        end
+    end
+    return "other"
+end
+
+local function ResolveOmenIcon()
+    if C_Spell and C_Spell.GetSpellTexture then
+        local ok, tex = pcall(C_Spell.GetSpellTexture, 16870)
+        if ok and not IsSecret(tex) and tex then return tex end
+        local ok2, tex2 = pcall(C_Spell.GetSpellTexture, 16864)
+        if ok2 and not IsSecret(tex2) and tex2 then return tex2 end
+    end
+    return DRUID_OMEN_ICON_FALLBACK
 end
 
 -- Checks a C_Traits configID for Unsealed Wrath, Shield Specialization, and Shieldsworn.
@@ -1479,6 +1536,7 @@ end
 local nativeSealContainer = nil
 local nativeEchoContainer = nil
 local nativeEchoPipContainers = {}
+local nativeOmenContainer = nil
 local nativePendingRebuild = false
 local nativeRebuildQueued = false
 
@@ -1681,22 +1739,119 @@ local function BuildNativePaladinAuras()
     return true
 end
 
-local function QueueNativeAuraRebuild()
-    if not isPaladinClass or not HasNativeAuraContainer() then return end
+BuildNativeDruidAuras = function()
+    if not clockFrame or not clockFrame.omenBox then return false end
+    if not isDruidClass or not HasNativeAuraContainer() then return false end
+    if InCombatLockdown and InCombatLockdown() then
+        nativePendingRebuild = true
+        return false
+    end
+    nativePendingRebuild = false
+
+    if nativeOmenContainer then
+        pcall(nativeOmenContainer.SetEnabled, nativeOmenContainer, false)
+        pcall(nativeOmenContainer.Hide, nativeOmenContainer)
+        nativeOmenContainer = nil
+    end
+
+    local sz = (db and db.size) or DEFAULTS.size
+    local boxSz = Clamp(math.floor(sz * 0.50 + 0.5), 16, 160)
+    local innerBoxSz = math.floor(boxSz * 0.80 + 0.5)
+    local ob = clockFrame.omenBox
+
+    local up = Enum and Enum.NumericRuleFormatRounding and Enum.NumericRuleFormatRounding.Up
+    local timerFmt = CreateNumericFormatter({
+        { threshold = 0, format = "%ds", step = 1, rounding = up },
+        { threshold = 60, format = "%d:%02d", step = 1, rounding = up,
+          components = { { div = 60 }, { mod = 60 } } },
+    })
+
+    if ob.nativeWrap then
+        pcall(function()
+            local c = CreateFrame("AuraContainer", nil, ob.nativeWrap, "CustomAuraContainerTemplate")
+            c:SetEnabled(false)
+            c:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+            c:SetPoint("TOPLEFT", ob, "TOPLEFT")
+            c:SetUnit("player")
+            c:AddAuraSlot("Omen", "HELPFUL", {
+                candidateFilters = { includeSpellIDs = DRUID_OMEN_CLEARCAST_IDS },
+                initializeFrame = function(button)
+                    button:EnableMouse(false)
+                    button:ClearAllPoints()
+                    button:SetAllPoints(ob)
+                    button:SetFrameLevel(ob:GetFrameLevel() + 2)
+
+                    local icon = button:CreateTexture(nil, "ARTWORK")
+                    icon:SetSize(innerBoxSz, innerBoxSz)
+                    icon:SetPoint("CENTER", ob, "CENTER", 0, 0)
+                    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                    button:SetIcon(icon)
+
+                    local cd = CreateFrame("Cooldown", nil, button, "CooldownFrameTemplate")
+                    cd:SetAllPoints(icon)
+                    cd:SetFrameLevel(ob:GetFrameLevel() + 3)
+                    cd:SetReverse(false)
+                    if cd.SetDrawEdge then cd:SetDrawEdge(true) end
+                    if cd.SetDrawBling then cd:SetDrawBling(false) end
+                    if cd.SetHideCountdownNumbers then cd:SetHideCountdownNumbers(true) end
+                    if cd.SetSwipeColor then cd:SetSwipeColor(0, 0, 0, 0.42) end
+                    pcall(button.SetDurationCooldown, button, cd)
+
+                    -- Bright emerald-gold pulsing proc glow that appears ONLY when Clearcasting procs
+                    local glowFrame = CreateFrame("Frame", nil, button)
+                    glowFrame:SetAllPoints(ob)
+                    glowFrame:SetFrameLevel(ob:GetFrameLevel() + 7)
+                    local glow = glowFrame:CreateTexture(nil, "OVERLAY")
+                    glow:SetPoint("CENTER", ob, "CENTER", 0, 0)
+                    glow:SetSize(math.floor(boxSz * 1.65 + 0.5), math.floor(boxSz * 1.65 + 0.5))
+                    glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+                    glow:SetBlendMode("ADD")
+                    glow:SetVertexColor(0.38, 1.0, 0.58, 0.95)
+                    pcall(function()
+                        local ag = glow:CreateAnimationGroup()
+                        ag:SetLooping("BOUNCE")
+                        local fade = ag:CreateAnimation("Alpha")
+                        fade:SetFromAlpha(1.0)
+                        fade:SetToAlpha(0.42)
+                        fade:SetDuration(0.45)
+                        ag:Play()
+                    end)
+
+                    local timer = glowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                    timer:SetPoint("TOP", ob, "BOTTOM", 0, -3)
+                    timer:SetJustifyH("CENTER")
+                    timer:SetTextColor(0.48, 1.0, 0.62, 1)
+
+                    if not (timerFmt and pcall(button.SetDurationText, button, timer, { textFormatter = timerFmt })) then
+                        pcall(button.SetDurationText, button, timer, {})
+                    end
+                end,
+            })
+            c:SetAuraSlotEnabled("Omen", true)
+            c:SetEnabled(true)
+            nativeOmenContainer = c
+        end)
+    end
+    return true
+end
+
+QueueNativeAuraRebuild = function()
+    if (not isPaladinClass and not isDruidClass) or not HasNativeAuraContainer() then return end
     nativePendingRebuild = true
     if InCombatLockdown and InCombatLockdown() then return end
     if nativeRebuildQueued then return end
     nativeRebuildQueued = true
-    if C_Timer and C_Timer.After then
-        C_Timer.After(0.15, function()
-            nativeRebuildQueued = false
-            if nativePendingRebuild then
-                BuildNativePaladinAuras()
-            end
-        end)
-    else
+    local function RunRebuild()
         nativeRebuildQueued = false
-        BuildNativePaladinAuras()
+        if nativePendingRebuild then
+            if isPaladinClass then BuildNativePaladinAuras() end
+            if isDruidClass then BuildNativeDruidAuras() end
+        end
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.15, RunRebuild)
+    else
+        RunRebuild()
     end
 end
 
@@ -1789,6 +1944,197 @@ UpdatePaladinUI = function()
             shb:Hide()
         end
     end
+end
+
+local function RefreshDruidOmenFallbackAura()
+    if not isDruidClass or testDruidPreview or HasNativeAuraContainer() then return end
+    local inCombat = (InCombatLockdown and InCombatLockdown()) or (UnitAffectingCombat and UnitAffectingCombat("player"))
+    if inCombat then return end
+    local found = false
+    if C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
+        for spID in pairs(DRUID_OMEN_CLEARCAST_IDS) do
+            local ok, data = pcall(C_UnitAuras.GetPlayerAuraBySpellID, spID)
+            if ok and type(data) == "table" then
+                local _, _, _, icon, _, dur, exp = ExtractAuraFields(data)
+                omenState.active = true
+                omenState.icon = icon or ResolveOmenIcon()
+                omenState.duration = (dur and dur > 0) and dur or 15
+                omenState.expirationTime = (exp and exp > 0) and exp or (GetTime() + 15)
+                found = true
+                break
+            end
+        end
+    end
+    if not found then
+        omenState.active = false
+        omenState.duration = 0
+        omenState.expirationTime = 0
+    end
+end
+
+UpdateDruidComboPoints = function()
+    if not clockFrame or not clockFrame.comboOrbs then return end
+    local activeForm = testDruidPreview and testDruidForm or druidForm
+    local showCP = (isDruidClass or testDruidPreview) and (activeForm == "cat")
+    if not showCP then
+        for i = 1, MAX_COMBO_POINTS do
+            if clockFrame.comboOrbs[i] then clockFrame.comboOrbs[i]:Hide() end
+        end
+        return
+    end
+
+    local cp = 0
+    if testDruidPreview then
+        cp = testDruidCP
+    else
+        local hasTarget = true
+        if UnitExists then
+            local okE, exists = pcall(UnitExists, "target")
+            if okE and not IsSecret(exists) then
+                hasTarget = (exists == true)
+            end
+        end
+        if hasTarget then
+            local gotCP = false
+            if GetComboPoints then
+                local okG, val = pcall(GetComboPoints, "player", "target")
+                if okG and val ~= nil then
+                    cp = val
+                    gotCP = true
+                end
+            end
+            if (not gotCP or (not IsSecret(cp) and cp == 0)) and UnitPower then
+                local cpEnum = (Enum and Enum.PowerType and Enum.PowerType.ComboPoints) or 4
+                local okP, val = pcall(UnitPower, "player", cpEnum)
+                if okP and val ~= nil then
+                    cp = val
+                end
+            end
+        end
+    end
+
+    local isMaxCP = (not IsSecret(cp) and type(cp) == "number" and cp >= MAX_COMBO_POINTS)
+    for i = 1, MAX_COMBO_POINTS do
+        local orb = clockFrame.comboOrbs[i]
+        if orb then
+            orb:Show()
+            -- Secret-safe StatusBar trick: range [i-1, i] renders 0% if cp < i and 100% if cp >= i
+            -- without ever performing Lua comparisons or arithmetic on secret values.
+            orb.fillBar:SetMinMaxValues(i - 1, i)
+            pcall(orb.fillBar.SetValue, orb.fillBar, cp)
+            if isMaxCP then
+                orb.fillBar:SetStatusBarColor(1.0, 0.34, 0.12, 1.0)
+            else
+                orb.fillBar:SetStatusBarColor(0.92, 0.16, 0.14, 1.0)
+            end
+        end
+    end
+end
+
+UpdateDruidPowerBar = function()
+    if not clockFrame or not clockFrame.druidPowerBar then return end
+    local pb = clockFrame.druidPowerBar
+    local activeForm = testDruidPreview and testDruidForm or druidForm
+    local showBar = (isDruidClass or testDruidPreview) and (activeForm == "cat" or activeForm == "bear")
+    if not showBar then
+        pb:Hide()
+        return
+    end
+
+    pb:Show()
+    local isCat = (activeForm == "cat")
+    if isCat then
+        pb.bar:SetStatusBarColor(1.0, 0.86, 0.14, 1.0) -- Classic Energy yellow
+    else
+        pb.bar:SetStatusBarColor(0.88, 0.16, 0.16, 1.0) -- Classic Rage red
+    end
+
+    if testDruidPreview then
+        pb.bar:SetMinMaxValues(0, 100)
+        pb.bar:SetValue(testDruidPower)
+        pb.valueText:SetText(tostring(testDruidPower))
+        return
+    end
+
+    local powerEnum = isCat
+        and ((Enum and Enum.PowerType and Enum.PowerType.Energy) or 3)
+        or  ((Enum and Enum.PowerType and Enum.PowerType.Rage) or 1)
+
+    local curVal, maxVal = 0, 100
+    if UnitPowerMax then
+        local okM, m = pcall(UnitPowerMax, "player", powerEnum)
+        if okM and m ~= nil then maxVal = m end
+    end
+    if UnitPower then
+        local okC, c = pcall(UnitPower, "player", powerEnum)
+        if okC and c ~= nil then curVal = c end
+    end
+
+    -- Direct C++ passthrough: StatusBar and FontString accept Secret Values natively in 12.0+
+    if IsSecret(maxVal) then
+        pcall(pb.bar.SetMinMaxValues, pb.bar, 0, maxVal)
+    else
+        pcall(pb.bar.SetMinMaxValues, pb.bar, 0, (type(maxVal) == "number" and maxVal > 0) and maxVal or 100)
+    end
+    pcall(pb.bar.SetValue, pb.bar, curVal)
+    pcall(pb.valueText.SetText, pb.valueText, curVal)
+end
+
+UpdateDruidUI = function()
+    if not clockFrame then return end
+    local showOmenBox = isDruidClass or testDruidPreview
+    local useNative = isDruidClass and not testDruidPreview and HasNativeAuraContainer()
+
+    local ob = clockFrame.omenBox
+    if ob then
+        if showOmenBox then
+            ob:Show()
+            local omenIcon = ResolveOmenIcon()
+            ob.dimIcon:SetTexture(omenIcon)
+            if ob.nativeWrap then ob.nativeWrap:SetAlpha(useNative and 1 or 0) end
+            if useNative then
+                ob.activeIcon:Hide()
+                ob.glowTex:Hide()
+                if ob.cooldown then ob.cooldown:Clear() end
+                ob.timerText:SetText("")
+            else
+                local isActive = testDruidPreview and testDruidOmenActive or omenState.active
+                if isActive then
+                    ob.activeIcon:SetTexture(omenState.icon or omenIcon)
+                    ob.activeIcon:Show()
+                    ob.glowTex:Show()
+                    if ob.cooldown and omenState.duration > 0 and omenState.expirationTime > 0 then
+                        ob.cooldown:SetCooldown(omenState.expirationTime - omenState.duration, omenState.duration)
+                    elseif ob.cooldown then
+                        ob.cooldown:Clear()
+                    end
+                    local rem = omenState.expirationTime - GetTime()
+                    ob.timerText:SetText(rem > 0 and (("%ds"):format(math.ceil(rem))) or "")
+                else
+                    ob.activeIcon:Hide()
+                    ob.glowTex:Hide()
+                    if ob.cooldown then ob.cooldown:Clear() end
+                    ob.timerText:SetText("")
+                end
+            end
+        else
+            ob:Hide()
+        end
+    end
+
+    UpdateDruidComboPoints()
+    UpdateDruidPowerBar()
+end
+
+RefreshDruidStatus = function()
+    isDruidClass = DetectPlayerIsDruid()
+    if isDruidClass then
+        druidForm = DetectDruidForm()
+        RefreshDruidOmenFallbackAura()
+    else
+        druidForm = "other"
+    end
+    if UpdateDruidUI then UpdateDruidUI() end
 end
 
 local RefreshGridOverlay, UpdateDragLabel, ComputeSnappedPosition -- forward declarations
@@ -2125,7 +2471,55 @@ local function ApplyClockLayout()
         shb.cooldown:SetSize(innerBoxSz, innerBoxSz)
     end
 
-    if isPaladinClass and HasNativeAuraContainer() then
+    -- Druid Left Omen of Clarity Box (same size & left placement as Paladin Seal Box)
+    if clockFrame.omenBox then
+        local ob = clockFrame.omenBox
+        ob:SetSize(boxSz, boxSz)
+        ob:ClearAllPoints()
+        ob:SetPoint("RIGHT", clockFrame, "LEFT", -boxGap, 0)
+        ob.bgTex:SetSize(innerBoxSz, innerBoxSz)
+        ob.dimIcon:SetSize(innerBoxSz, innerBoxSz)
+        ob.activeIcon:SetSize(innerBoxSz, innerBoxSz)
+        ob.cooldown:SetSize(innerBoxSz, innerBoxSz)
+        ob.glowTex:SetSize(math.floor(boxSz * 1.65 + 0.5), math.floor(boxSz * 1.65 + 0.5))
+    end
+
+    -- Druid Cat Form 5 Combo Points curved around the right arc of the swing circle (TargetFrame style)
+    if clockFrame.comboOrbs then
+        local cpOrbSz = Clamp(math.floor(sz * 0.165 + 0.5), 12, 34)
+        local cpBgSz = math.floor(cpOrbSz * 0.78 + 0.5)
+        local cpFillSz = math.max(6, math.floor(cpOrbSz * 0.64 + 0.5))
+        local orbitR = (sz * 0.5) + (cpOrbSz * 0.22)
+        local angles = { 42, 21, 0, -21, -42 }
+        for i = 1, MAX_COMBO_POINTS do
+            local orb = clockFrame.comboOrbs[i]
+            if orb then
+                local rad = math.rad(angles[i])
+                local ox = math.floor(orbitR * math.cos(rad) + 0.5)
+                local oy = math.floor(orbitR * math.sin(rad) + 0.5)
+                orb:SetSize(cpOrbSz, cpOrbSz)
+                orb:ClearAllPoints()
+                orb:SetPoint("CENTER", clockFrame, "CENTER", ox, oy)
+                orb.bgTex:SetSize(cpBgSz, cpBgSz)
+                orb.fillBar:SetSize(cpFillSz, cpFillSz)
+            end
+        end
+    end
+
+    -- Druid Cat Energy / Bear Rage bar across the bottom below the swing circle
+    local barGap = Clamp(math.floor(sz * 0.08 + 0.5), 6, 18)
+    local barH = Clamp(math.floor(sz * 0.14 + 0.5), 13, 30)
+    if clockFrame.druidPowerBar then
+        local pb = clockFrame.druidPowerBar
+        local barW = Clamp(math.floor(sz * 1.15 + 0.5), 76, 280)
+        pb:SetSize(barW, barH)
+        pb:ClearAllPoints()
+        pb:SetPoint("TOP", clockFrame, "BOTTOM", 0, -barGap)
+        local fontSz = Clamp(math.floor(barH * 0.66 + 0.5), 9, 18)
+        pb.valueText:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", fontSz, "OUTLINE")
+    end
+
+    if (isPaladinClass or isDruidClass) and HasNativeAuraContainer() then
         QueueNativeAuraRebuild()
     end
 
@@ -2135,9 +2529,10 @@ local function ApplyClockLayout()
         local curY = db.y or -150
         clockFrame:SetMovable(true)
         clockFrame.dragOverlay:ClearAllPoints()
-        local padX = (isPaladinClass or testPaladinPreview) and (boxSz + boxGap + math.floor(boxSz * 0.25)) or 0
+        local padX = (isPaladinClass or isDruidClass or testPaladinPreview or testDruidPreview) and (boxSz + boxGap + math.floor(boxSz * 0.25)) or 0
+        local padBottom = (isDruidClass or testDruidPreview) and (barGap + barH + 4) or 0
         clockFrame.dragOverlay:SetPoint("TOPLEFT", clockFrame, "TOPLEFT", -padX, 0)
-        clockFrame.dragOverlay:SetPoint("BOTTOMRIGHT", clockFrame, "BOTTOMRIGHT", padX, 0)
+        clockFrame.dragOverlay:SetPoint("BOTTOMRIGHT", clockFrame, "BOTTOMRIGHT", padX, -padBottom)
         clockFrame.dragOverlay:EnableMouse(true)
         clockFrame.dragOverlay:Show()
         clockFrame.unlockRing:Show()
@@ -2161,6 +2556,7 @@ local function ApplyClockLayout()
     end
     UpdateOffHandVisibility()
     UpdatePaladinUI()
+    UpdateDruidUI()
     RefreshVisibility()
 end
 
@@ -2841,6 +3237,165 @@ local function CreateClockFrame()
     shieldBox:Hide()
     f.shieldBox = shieldBox
 
+    -- 9. Druid Omen of Clarity Proc Box (Left of the swing circle, same style as Paladin Seal Box)
+    local omenBox = CreateFrame("Frame", nil, f)
+    omenBox:SetFrameLevel(baseLevel + 2)
+    omenBox:EnableMouse(false)
+
+    local obBg = omenBox:CreateTexture(nil, "BACKGROUND", nil, 0)
+    obBg:SetPoint("CENTER", omenBox, "CENTER", 0, 0)
+    SetSolidLineColor(obBg, 0.12, 0.09, 0.05, 0.86)
+    omenBox.bgTex = obBg
+
+    -- Subtle dimmed placeholder icon when Clearcasting is inactive
+    local obDim = omenBox:CreateTexture(nil, "ARTWORK", nil, 0)
+    obDim:SetPoint("CENTER", omenBox, "CENTER", 0, 0)
+    obDim:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    obDim:SetTexture(DRUID_OMEN_ICON_FALLBACK)
+    if obDim.SetDesaturated then obDim:SetDesaturated(true) end
+    obDim:SetVertexColor(0.55, 0.55, 0.55, 0.22)
+    omenBox.dimIcon = obDim
+
+    -- Fallback / test active icon + cooldown + glow (hidden when native AuraContainer is active)
+    local obActive = omenBox:CreateTexture(nil, "ARTWORK", nil, 1)
+    obActive:SetPoint("CENTER", omenBox, "CENTER", 0, 0)
+    obActive:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    obActive:SetTexture(DRUID_OMEN_ICON_FALLBACK)
+    obActive:Hide()
+    omenBox.activeIcon = obActive
+
+    local obCD = CreateFrame("Cooldown", nil, omenBox, "CooldownFrameTemplate")
+    obCD:SetPoint("CENTER", omenBox, "CENTER", 0, 0)
+    obCD:SetFrameLevel(baseLevel + 3)
+    obCD:SetReverse(false)
+    if obCD.SetDrawEdge then obCD:SetDrawEdge(true) end
+    if obCD.SetDrawBling then obCD:SetDrawBling(false) end
+    if obCD.SetHideCountdownNumbers then obCD:SetHideCountdownNumbers(true) end
+    if obCD.SetSwipeColor then obCD:SetSwipeColor(0, 0, 0, 0.42) end
+    omenBox.cooldown = obCD
+
+    local obNativeWrap = CreateFrame("Frame", nil, omenBox)
+    obNativeWrap:SetAllPoints(omenBox)
+    obNativeWrap:SetFrameLevel(baseLevel + 3)
+    omenBox.nativeWrap = obNativeWrap
+
+    local obBezelFrame = CreateFrame("Frame", nil, omenBox)
+    obBezelFrame:SetAllPoints(omenBox)
+    obBezelFrame:SetFrameLevel(baseLevel + 6)
+    local obBezel = obBezelFrame:CreateTexture(nil, "OVERLAY", nil, 1)
+    obBezel:SetAllPoints(omenBox)
+    obBezel:SetTexture(TEX_SEAL_BOX)
+    omenBox.bezelTex = obBezel
+
+    local obGlowFrame = CreateFrame("Frame", nil, omenBox)
+    obGlowFrame:SetAllPoints(omenBox)
+    obGlowFrame:SetFrameLevel(baseLevel + 7)
+    local obGlow = obGlowFrame:CreateTexture(nil, "OVERLAY", nil, 2)
+    obGlow:SetPoint("CENTER", omenBox, "CENTER", 0, 0)
+    obGlow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+    obGlow:SetBlendMode("ADD")
+    obGlow:SetVertexColor(0.38, 1.0, 0.58, 0.95)
+    obGlow:Hide()
+    omenBox.glowTex = obGlow
+
+    local obTimer = obBezelFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    obTimer:SetPoint("TOP", omenBox, "BOTTOM", 0, -3)
+    obTimer:SetJustifyH("CENTER")
+    obTimer:SetTextColor(0.48, 1.0, 0.62, 1)
+    obTimer:SetText("")
+    omenBox.timerText = obTimer
+
+    omenBox:Hide()
+    f.omenBox = omenBox
+
+    -- 10. Druid Cat Form Combo Points (5 TargetFrame-style orbs curved around the right arc of the swing circle)
+    f.comboOrbs = {}
+    for i = 1, MAX_COMBO_POINTS do
+        local orb = CreateFrame("Frame", nil, f)
+        orb:SetFrameLevel(baseLevel + 7)
+        orb:EnableMouse(false)
+
+        local oBg = orb:CreateTexture(nil, "BACKGROUND", nil, 0)
+        oBg:SetPoint("CENTER", orb, "CENTER", 0, 0)
+        oBg:SetTexture(TEX_DISC)
+        oBg:SetVertexColor(0.09, 0.06, 0.05, 1.0)
+        orb.bgTex = oBg
+
+        local oBar = CreateFrame("StatusBar", nil, orb)
+        oBar:SetPoint("CENTER", orb, "CENTER", 0, 0)
+        oBar:SetFrameLevel(baseLevel + 8)
+        oBar:SetOrientation("VERTICAL")
+        oBar:SetMinMaxValues(i - 1, i)
+        oBar:SetValue(0)
+        oBar:SetStatusBarTexture(TEX_DISC)
+        oBar:SetStatusBarColor(0.92, 0.16, 0.14, 1.0)
+        orb.fillBar = oBar
+
+        local oRingFrame = CreateFrame("Frame", nil, orb)
+        oRingFrame:SetAllPoints(orb)
+        oRingFrame:SetFrameLevel(baseLevel + 9)
+        local oRing = oRingFrame:CreateTexture(nil, "OVERLAY", nil, 1)
+        oRing:SetAllPoints(orb)
+        oRing:SetTexture(TEX_PIP_RING)
+        orb.ringTex = oRing
+
+        orb:Hide()
+        f.comboOrbs[i] = orb
+    end
+
+    -- 11. Druid Cat Energy / Bear Rage Bar across the bottom below the swing circle
+    local druidPowerBar = CreateFrame("Frame", nil, f)
+    druidPowerBar:SetFrameLevel(baseLevel + 4)
+    druidPowerBar:EnableMouse(false)
+
+    -- Antique-brass outer border + dark inner trim matching ClockBezel / SealBoxBezel
+    local pbOuter = druidPowerBar:CreateTexture(nil, "BACKGROUND", nil, 0)
+    pbOuter:SetAllPoints(druidPowerBar)
+    SetSolidLineColor(pbOuter, 0.68, 0.55, 0.28, 0.96)
+
+    local pbInner = druidPowerBar:CreateTexture(nil, "BACKGROUND", nil, 1)
+    pbInner:SetPoint("TOPLEFT", druidPowerBar, "TOPLEFT", 1.5, -1.5)
+    pbInner:SetPoint("BOTTOMRIGHT", druidPowerBar, "BOTTOMRIGHT", -1.5, 1.5)
+    SetSolidLineColor(pbInner, 0.10, 0.07, 0.04, 0.96)
+
+    local pbFillBg = druidPowerBar:CreateTexture(nil, "BACKGROUND", nil, 2)
+    pbFillBg:SetPoint("TOPLEFT", druidPowerBar, "TOPLEFT", 3, -3)
+    pbFillBg:SetPoint("BOTTOMRIGHT", druidPowerBar, "BOTTOMRIGHT", -3, 3)
+    SetSolidLineColor(pbFillBg, 0.08, 0.06, 0.04, 0.88)
+
+    local pbStatus = CreateFrame("StatusBar", nil, druidPowerBar)
+    pbStatus:SetPoint("TOPLEFT", druidPowerBar, "TOPLEFT", 3, -3)
+    pbStatus:SetPoint("BOTTOMRIGHT", druidPowerBar, "BOTTOMRIGHT", -3, 3)
+    pbStatus:SetFrameLevel(baseLevel + 5)
+    pbStatus:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
+    pbStatus:SetStatusBarColor(1.0, 0.86, 0.14, 1.0)
+    pbStatus:SetMinMaxValues(0, 100)
+    pbStatus:SetValue(0)
+    druidPowerBar.bar = pbStatus
+
+    local pbTextFrame = CreateFrame("Frame", nil, druidPowerBar)
+    pbTextFrame:SetAllPoints(druidPowerBar)
+    pbTextFrame:SetFrameLevel(baseLevel + 6)
+    local pbValue = pbTextFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pbValue:SetPoint("CENTER", pbTextFrame, "CENTER", 0, 0)
+    pbValue:SetJustifyH("CENTER")
+    pbValue:SetTextColor(1, 1, 1, 1)
+    if pbValue.SetShadowOffset then pbValue:SetShadowOffset(1, -1) end
+    druidPowerBar.valueText = pbValue
+
+    local druidBarAccum = 0
+    druidPowerBar:SetScript("OnUpdate", function(_, elapsed)
+        druidBarAccum = druidBarAccum + (elapsed or 0)
+        if druidBarAccum < 0.05 then return end
+        druidBarAccum = 0
+        if isDruidClass and not testDruidPreview then
+            UpdateDruidPowerBar()
+        end
+    end)
+
+    druidPowerBar:Hide()
+    f.druidPowerBar = druidPowerBar
+
     -- Dedicated top-level drag hitbox with live grid + screen-center magnetic snapping
     local dragOverlay = CreateFrame("Frame", nil, f)
     dragOverlay:SetFrameLevel(baseLevel + 12)
@@ -3157,7 +3712,17 @@ local function QueueShieldManaRefillPopup()
 end
 
 function handlers.UNIT_POWER_UPDATE(unit, powerType)
-    if not isPaladinClass or IsSecret(unit) or unit ~= "player" then return end
+    if IsSecret(unit) or unit ~= "player" then return end
+    if isDruidClass and not testDruidPreview then
+        if IsSecret(powerType) or powerType == "COMBO_POINTS" then
+            UpdateDruidComboPoints()
+        end
+        if IsSecret(powerType) or powerType == "ENERGY" or powerType == "RAGE" then
+            UpdateDruidPowerBar()
+        end
+        return
+    end
+    if not isPaladinClass then return end
     if not IsSecret(powerType) and powerType ~= "MANA" then return end
     local now = GetTime()
     if (now - recentManaProcTime) <= 0.25 then
@@ -3277,21 +3842,73 @@ function handlers.PLAYER_EQUIPMENT_CHANGED(slot)
     end
 end
 
+function handlers.UNIT_POWER_FREQUENT(unit, powerType)
+    if not isDruidClass or testDruidPreview or IsSecret(unit) or unit ~= "player" then return end
+    if IsSecret(powerType) or powerType == "COMBO_POINTS" then
+        UpdateDruidComboPoints()
+    end
+    if IsSecret(powerType) or powerType == "ENERGY" or powerType == "RAGE" then
+        UpdateDruidPowerBar()
+    end
+end
+
+function handlers.UNIT_MAXPOWER(unit)
+    if IsSecret(unit) or unit ~= "player" then return end
+    if isDruidClass and not testDruidPreview then
+        UpdateDruidPowerBar()
+    end
+end
+
+function handlers.UNIT_DISPLAYPOWER(unit)
+    if IsSecret(unit) or unit ~= "player" then return end
+    if isDruidClass then
+        druidForm = DetectDruidForm()
+        UpdateDruidUI()
+    end
+end
+
+function handlers.UPDATE_SHAPESHIFT_FORM()
+    if isDruidClass then
+        druidForm = DetectDruidForm()
+        UpdateDruidUI()
+    end
+end
+
+function handlers.UPDATE_SHAPESHIFT_FORMS()
+    if isDruidClass then
+        druidForm = DetectDruidForm()
+        UpdateDruidUI()
+    end
+end
+
+function handlers.UNIT_COMBO_POINTS(unit)
+    if not isDruidClass or testDruidPreview then return end
+    if not IsSecret(unit) and unit ~= nil and unit ~= "player" and unit ~= "target" then return end
+    UpdateDruidComboPoints()
+end
+
 function handlers.PLAYER_ENTERING_WORLD()
     ApplyBlizzardBarCVar()
     RefreshOffHandStatus()
     RefreshPaladinStatus()
+    RefreshDruidStatus()
     ApplyClockLayout()
     if C_Timer and C_Timer.After then
         C_Timer.After(0.5, function()
             if isPaladinClass then
                 RefreshPaladinStatus()
                 ApplyClockLayout()
+            elseif isDruidClass then
+                RefreshDruidStatus()
+                ApplyClockLayout()
             end
         end)
         C_Timer.After(2.0, function()
             if isPaladinClass then
                 RefreshPaladinStatus()
+                ApplyClockLayout()
+            elseif isDruidClass then
+                RefreshDruidStatus()
                 ApplyClockLayout()
             end
         end)
@@ -3300,9 +3917,12 @@ end
 
 function handlers.UNIT_AURA(unit)
     if IsSecret(unit) or unit ~= "player" then return end
-    if not isPaladinClass then return end
-
-    RefreshPaladinAuras()
+    if isPaladinClass then
+        RefreshPaladinAuras()
+    elseif isDruidClass then
+        RefreshDruidOmenFallbackAura()
+        UpdateDruidUI()
+    end
 end
 
 function handlers.UNIT_SPELLCAST_SENT(unit, _, _, spellID)
@@ -3438,6 +4058,12 @@ function handlers.SPELLS_CHANGED()
         if nativePendingRebuild then
             BuildNativePaladinAuras()
         end
+    elseif isDruidClass then
+        RefreshDruidStatus()
+        ApplyClockLayout()
+        if nativePendingRebuild then
+            BuildNativeDruidAuras()
+        end
     end
 end
 
@@ -3468,6 +4094,12 @@ function handlers.PLAYER_LEVEL_UP()
         if nativePendingRebuild then
             BuildNativePaladinAuras()
         end
+    elseif isDruidClass then
+        RefreshDruidStatus()
+        ApplyClockLayout()
+        if nativePendingRebuild then
+            BuildNativeDruidAuras()
+        end
     end
 end
 
@@ -3487,11 +4119,20 @@ function handlers.PLAYER_REGEN_ENABLED()
         if nativePendingRebuild then
             BuildNativePaladinAuras()
         end
+    elseif isDruidClass then
+        RefreshDruidStatus()
+        ApplyClockLayout()
+        if nativePendingRebuild then
+            BuildNativeDruidAuras()
+        end
     end
     RefreshVisibility()
 end
 
 function handlers.PLAYER_TARGET_CHANGED()
+    if isDruidClass and not testDruidPreview then
+        UpdateDruidComboPoints()
+    end
     RefreshVisibility()
 end
 
@@ -3621,10 +4262,15 @@ local function CancelTestTimers()
         RefreshPaladinAuras()
         ApplyClockLayout()
     end
+    if testDruidPreview then
+        testDruidPreview = false
+        RefreshDruidStatus()
+        ApplyClockLayout()
+    end
     RefreshVisibility()
 end
 
-local function RunTestSimulation(dualMode)
+local function RunTestSimulation(dualMode, forceDruid)
     CancelTestTimers()
     if not C_Timer or not C_Timer.NewTimer then
         StartSwing(SWING_MH, 2.4, true)
@@ -3634,8 +4280,44 @@ local function RunTestSimulation(dualMode)
     local mhDur = 2.2
     local ohDur = 1.4
 
-    -- If on a Paladin (or always during test on a Paladin), also preview Active Seal + Unsealed Wrath 1->2->3 Echo stack pips!
-    if isPaladinClass then
+    -- Preview Druid Omen of Clarity + Cat Form (1..5 Combo Points + Energy Bar) -> Bear Form (Rage Bar)
+    if isDruidClass or forceDruid then
+        testDruidPreview = true
+        testDruidForm = "cat"
+        testDruidCP = 1
+        testDruidPower = 85
+        testDruidOmenActive = false
+        omenState.icon = ResolveOmenIcon()
+        omenState.duration = 15
+        omenState.expirationTime = GetTime() + 15
+        ApplyClockLayout()
+        EnsureLoopRunning()
+
+        testTimers[#testTimers + 1] = C_Timer.NewTimer(0.7, function()
+            testDruidCP = 2
+            testDruidPower = 50
+            testDruidOmenActive = true
+            omenState.expirationTime = GetTime() + 15
+            UpdateDruidUI()
+        end)
+        testTimers[#testTimers + 1] = C_Timer.NewTimer(1.6, function()
+            testDruidCP = 3
+            testDruidPower = 70
+            UpdateDruidUI()
+        end)
+        testTimers[#testTimers + 1] = C_Timer.NewTimer(2.5, function()
+            testDruidCP = 5
+            testDruidPower = 40
+            testDruidOmenActive = false
+            UpdateDruidUI()
+        end)
+        -- Switch preview to Bear Form with Rage bar
+        testTimers[#testTimers + 1] = C_Timer.NewTimer(4.0, function()
+            testDruidForm = "bear"
+            testDruidPower = 62
+            UpdateDruidUI()
+        end)
+    elseif isPaladinClass then
         testPaladinPreview = true
         local now = GetTime()
         sealState.active = true
@@ -4117,6 +4799,7 @@ function handlers.ADDON_LOADED(name)
     RegisterBlizzardOptionsPanel()
     RefreshOffHandStatus()
     RefreshPaladinStatus()
+    RefreshDruidStatus()
     ApplyClockLayout()
     ApplyBlizzardBarCVar()
 
@@ -4242,7 +4925,7 @@ SlashCmdList.SWINGCLOCK = function(msg)
         ApplyClockLayout()
         RefreshConfigUI()
     elseif cmd == "test" or cmd == "demo" then
-        RunTestSimulation(arg == "dual" or arg == "dw" or arg == "oh")
+        RunTestSimulation(arg == "dual" or arg == "dw" or arg == "oh", arg == "druid")
     elseif cmd == "size" and tonumber(arg) then
         db.size = Clamp(math.floor(tonumber(arg) + 0.5), 24, 320)
         ApplyClockLayout()
